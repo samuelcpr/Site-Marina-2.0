@@ -30,6 +30,17 @@ class Admin {
         this.waActiveCustomer = null;
         this.waUsage = { date: "", api_calls: 0, sent_messages: 0 };
         this.saasPulseCache = { ts: 0, data: null };
+        this.desktopId = this.generateDesktopId();
+        this.printerConfig = null;
+        this.lastOrderCount = 0;
+        this.orderPollingTimer = null;
+        // Ativa som por padrão se não estiver configurado
+        const savedSoundEnabled = localStorage.getItem('admin_sound_enabled');
+        this.soundEnabled = savedSoundEnabled === null ? true : savedSoundEnabled === 'true';
+        this.newOrderModal = null;
+        this.notificationAudio = null;
+        this.audioUnlocked = false;
+        this.activeNotifications = [];
         this.bulkSelection = {
             products: new Set(),
             categories: new Set(),
@@ -55,7 +66,581 @@ class Admin {
     async init() {
         this.initOpsPeriodFilters();
         this.initWhatsappUsage();
+        this.initPrinterSystem();
+        this.updateSoundToggle();
+        this.initNotificationAudio();
+        this.updateNotificationPermissionUi();
+        // Observação: Notification.requestPermission() exige gesto do usuário
+        // (clique). É invocado em login(), testNotificationSound(),
+        // simulateNewOrder() e enableNotifications().
         await this.checkAuth();
+    }
+
+    initNotificationAudio() {
+        if (this.notificationAudio) return;
+        try {
+            const audio = new Audio('/notification.mp3');
+            audio.preload = 'auto';
+            audio.loop = false;
+            this.notificationAudio = audio;
+        } catch (error) {
+            console.warn('Não foi possível inicializar áudio de notificação:', error);
+        }
+    }
+
+    async unlockNotifications() {
+        // Solicita permissão para notificações nativas (deve ser chamado dentro
+        // de um gesto do usuário — clique em botão de login/teste).
+        let permission = typeof Notification !== 'undefined' ? Notification.permission : 'denied';
+        if ('Notification' in window && Notification.permission === 'default') {
+            try {
+                permission = await Notification.requestPermission();
+            } catch (error) {
+                console.warn('Falha ao solicitar permissão de notificação:', error);
+            }
+        }
+
+        // Desbloqueia o autoplay do áudio com uma reprodução silenciosa.
+        // Após esse "unlock", o navegador permite play() programático nas
+        // próximas chegadas de pedido.
+        if (!this.audioUnlocked && this.notificationAudio) {
+            try {
+                const previousVolume = this.notificationAudio.volume;
+                this.notificationAudio.volume = 0;
+                const playPromise = this.notificationAudio.play();
+                if (playPromise && typeof playPromise.then === 'function') {
+                    await playPromise;
+                }
+                this.notificationAudio.pause();
+                this.notificationAudio.currentTime = 0;
+                this.notificationAudio.volume = previousVolume || 1;
+                this.audioUnlocked = true;
+            } catch (error) {
+                console.warn('Não foi possível desbloquear o áudio:', error);
+            }
+        }
+
+        this.updateNotificationPermissionUi();
+        return permission === 'granted';
+    }
+
+    async enableNotifications() {
+        const granted = await this.unlockNotifications();
+        if (granted) {
+            this.showToast('Notificações ativadas!', 'success');
+        } else if (typeof Notification !== 'undefined' && Notification.permission === 'denied') {
+            this.showToast('Permissão de notificações bloqueada pelo navegador. Habilite nas configurações do site.', 'error');
+        } else {
+            this.showToast('Permissão de notificação não concedida.', 'info');
+        }
+    }
+
+    updateNotificationPermissionUi() {
+        const btn = document.getElementById('notif-permission-btn');
+        if (!btn) return;
+        const permission = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+        if (permission === 'granted') {
+            btn.style.display = 'none';
+        } else if (permission === 'denied') {
+            btn.style.display = '';
+            btn.title = 'Permissão de notificação bloqueada — habilite manualmente nas configurações do site';
+            btn.innerHTML = '<i class="fa-solid fa-bell-slash"></i>';
+            btn.classList.add('btn-icon-danger');
+        } else {
+            btn.style.display = '';
+            btn.title = 'Habilitar notificações de novos pedidos';
+            btn.innerHTML = '<i class="fa-solid fa-bell"></i>';
+            btn.classList.remove('btn-icon-danger');
+        }
+    }
+
+    generateDesktopId() {
+        let id = localStorage.getItem('admin_desktop_id');
+        if (!id) {
+            id = 'desktop_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+            localStorage.setItem('admin_desktop_id', id);
+        }
+        return id;
+    }
+
+    initPrinterSystem() {
+        this.loadPrinterConfig();
+        this.registerDesktop();
+        this.startOrderPolling();
+    }
+
+    playNotificationSound() {
+        // Reproduz o arquivo de áudio para garantir som audível, independentemente
+        // das configurações de som de notificação do sistema operacional.
+        // (Esta é a abordagem usada por Gmail, Slack, Facebook etc.)
+        if (this.notificationAudio) {
+            try {
+                this.notificationAudio.currentTime = 0;
+                this.notificationAudio.volume = 1;
+                const playPromise = this.notificationAudio.play();
+                if (playPromise && typeof playPromise.catch === 'function') {
+                    playPromise.catch((error) => {
+                        console.warn('Falha ao reproduzir som de notificação. O áudio pode não ter sido desbloqueado por um gesto do usuário ainda.', error);
+                    });
+                }
+            } catch (error) {
+                console.warn('Erro ao reproduzir áudio de notificação:', error);
+            }
+        }
+
+        // Mostra notificação nativa do navegador (toast do sistema operacional).
+        // O som é tratado pelo elemento <audio>, então usamos silent: true para
+        // evitar dois sons sobrepostos quando o SO também tocaria seu som padrão.
+        if ('Notification' in window && Notification.permission === 'granted') {
+            try {
+                const notification = new Notification('Novo Pedido!', {
+                    body: 'Um novo pedido foi recebido',
+                    icon: '/favicon.ico',
+                    tag: 'new-order-' + Date.now(),
+                    requireInteraction: false,
+                    silent: true
+                });
+
+                notification.onclick = () => {
+                    window.focus();
+                    notification.close();
+                };
+
+                this.activeNotifications.push(notification);
+                // Fecha automaticamente após 10 segundos
+                setTimeout(() => {
+                    try { notification.close(); } catch (e) { /* noop */ }
+                    this.activeNotifications = this.activeNotifications.filter((n) => n !== notification);
+                }, 10000);
+            } catch (error) {
+                console.warn('Falha ao exibir notificação nativa:', error);
+            }
+        }
+    }
+
+    stopNotificationSound() {
+        if (this.notificationAudio) {
+            try {
+                this.notificationAudio.pause();
+                this.notificationAudio.currentTime = 0;
+            } catch (error) {
+                console.warn('Erro ao parar áudio de notificação:', error);
+            }
+        }
+        if (this.activeNotifications && this.activeNotifications.length) {
+            this.activeNotifications.forEach((n) => {
+                try { n.close(); } catch (e) { /* noop */ }
+            });
+            this.activeNotifications = [];
+        }
+    }
+
+    async loadPrinterConfig() {
+        try {
+            const response = await fetch(`/api/printer/config?desktop_id=${this.desktopId}`, {
+                credentials: 'include'
+            });
+            const result = await response.json();
+            if (result.success) {
+                this.printerConfig = result.config;
+                console.log('Impressora configurada:', this.printerConfig);
+            }
+        } catch (error) {
+            console.log('Nenhuma impressora configurada para este desktop');
+        }
+    }
+
+    async registerDesktop() {
+        try {
+            await fetch('/api/printer/register-desktop', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({ desktop_id: this.desktopId })
+            });
+        } catch (error) {
+            console.error('Erro ao registrar desktop:', error);
+        }
+    }
+
+    startOrderPolling() {
+        // Polling a cada 10 segundos para novos pedidos
+        this.orderPollingTimer = setInterval(async () => {
+            await this.checkNewOrders();
+        }, 10000);
+
+        // Verifica imediatamente ao iniciar
+        this.checkNewOrders();
+    }
+
+    async checkNewOrders() {
+        try {
+            const response = await fetch('/api/orders?per_page=1', {
+                credentials: 'include'
+            });
+            const result = await response.json();
+            
+            if (result.success && result.meta) {
+                const currentCount = result.meta.total;
+                console.log('Polling pedidos - Total:', currentCount, 'Último:', this.lastOrderCount);
+                
+                if (this.lastOrderCount > 0 && currentCount > this.lastOrderCount) {
+                    // Novo pedido detectado!
+                    const newOrdersCount = currentCount - this.lastOrderCount;
+                    console.log('Novo pedido detectado! Count:', newOrdersCount);
+                    this.triggerNewOrderAlert(newOrdersCount);
+                }
+                
+                this.lastOrderCount = currentCount;
+            }
+        } catch (error) {
+            console.error('Erro ao verificar novos pedidos:', error);
+        }
+    }
+
+    triggerNewOrderAlert(count) {
+        console.log('triggerNewOrderAlert chamado - Sound enabled:', this.soundEnabled, 'Count:', count);
+        
+        // Toca alarme sonoro se habilitado
+        if (this.soundEnabled) {
+            console.log('Tocando som de notificação...');
+            this.playNotificationSound();
+        } else {
+            console.log('Som desativado, não tocando');
+        }
+
+        // Mostra modal de notificação
+        this.showNewOrderModal(count);
+
+        // Se impressora configurada, imprime automaticamente
+        if (this.printerConfig) {
+            this.autoPrintLatestOrder();
+        }
+    }
+
+    showOrderNotification(count) {
+        // Método depreciado - usar showNewOrderModal
+        this.showNewOrderModal(count);
+    }
+
+    showNewOrderModal(count) {
+        // Remove modal existente se houver
+        if (this.newOrderModal) {
+            this.newOrderModal.remove();
+        }
+
+        const modal = document.createElement('div');
+        modal.className = 'new-order-modal';
+        modal.innerHTML = `
+            <div class="new-order-modal-content">
+                <div class="new-order-modal-header">
+                    <div class="new-order-modal-icon">
+                        <i class="fa-solid fa-bell"></i>
+                    </div>
+                    <h2>Novo Pedido Recebido!</h2>
+                    <button class="new-order-modal-close" onclick="window.admin.closeNewOrderModal()">
+                        <i class="fa-solid fa-times"></i>
+                    </button>
+                </div>
+                <div class="new-order-modal-body">
+                    <p class="new-order-modal-message">${count} novo(s) pedido(s) recebido(s)</p>
+                    <div class="new-order-modal-actions">
+                        <button class="btn btn-primary" onclick="window.admin.closeNewOrderModal(); window.admin.navigate('orders')">
+                            <i class="fa-solid fa-list"></i> Ver Pedidos
+                        </button>
+                        <button class="btn btn-outline-secondary" onclick="window.admin.closeNewOrderModal(); window.admin.stopAlarm()">
+                            <i class="fa-solid fa-volume-mute"></i> Parar Alarme
+                        </button>
+                    </div>
+                </div>
+            </div>
+        `;
+
+        document.body.appendChild(modal);
+        this.newOrderModal = modal;
+
+        // Auto-remove após 30 segundos
+        this.modalTimeout = setTimeout(() => {
+            this.closeNewOrderModal();
+        }, 30000);
+    }
+
+    closeNewOrderModal() {
+        if (this.newOrderModal) {
+            this.newOrderModal.remove();
+            this.newOrderModal = null;
+        }
+        if (this.modalTimeout) {
+            clearTimeout(this.modalTimeout);
+            this.modalTimeout = null;
+        }
+        this.stopAlarm();
+    }
+
+    toggleSound() {
+        this.soundEnabled = !this.soundEnabled;
+        localStorage.setItem('admin_sound_enabled', this.soundEnabled);
+        this.updateSoundToggle();
+        
+        if (this.soundEnabled) {
+            this.showToast('Notificações sonoras ativadas', 'success');
+        } else {
+            this.showToast('Notificações sonoras desativadas', 'info');
+        }
+    }
+
+    updateSoundToggle() {
+        const toggleBtn = document.getElementById('sound-toggle-btn');
+        const toggleCheckbox = document.getElementById('sound-enabled-toggle');
+        const statusText = document.getElementById('sound-status-text');
+        
+        if (toggleBtn) {
+            if (this.soundEnabled) {
+                toggleBtn.innerHTML = '<i class="fa-solid fa-volume-up"></i>';
+                toggleBtn.classList.add('active');
+                toggleBtn.title = 'Som ativado - Clique para desativar';
+            } else {
+                toggleBtn.innerHTML = '<i class="fa-solid fa-volume-mute"></i>';
+                toggleBtn.classList.remove('active');
+                toggleBtn.title = 'Som desativado - Clique para ativar';
+            }
+        }
+        
+        if (toggleCheckbox) {
+            toggleCheckbox.checked = this.soundEnabled;
+        }
+        
+        if (statusText) {
+            statusText.textContent = this.soundEnabled ? 'Ativado' : 'Desativado';
+        }
+    }
+
+    async testNotificationSound() {
+        await this.unlockNotifications();
+        this.playNotificationSound();
+        this.showToast('Som de teste tocado!', 'success');
+    }
+
+    async simulateNewOrder() {
+        console.log('Simulando novo pedido...');
+        await this.unlockNotifications();
+        this.triggerNewOrderAlert(1);
+        this.showToast('Notificação de pedido simulada!', 'info');
+    }
+
+    stopAlarm() {
+        this.stopNotificationSound();
+    }
+
+    async autoPrintLatestOrder() {
+        try {
+            const response = await fetch('/api/orders?per_page=1&sort_by=id&sort_dir=desc', {
+                credentials: 'include'
+            });
+            const result = await response.json();
+            
+            if (result.success && result.items && result.items.length > 0) {
+                const latestOrder = result.items[0];
+                await this.printOrder(latestOrder.id);
+            }
+        } catch (error) {
+            console.error('Erro ao auto-imprimir pedido:', error);
+        }
+    }
+
+    async printOrder(orderId) {
+        if (!this.printerConfig) {
+            alert('Impressora não configurada. Configure em Configurações > Impressora.');
+            return;
+        }
+
+        try {
+            const response = await fetch(`/api/printer/print/${orderId}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({ desktop_id: this.desktopId })
+            });
+            const result = await response.json();
+
+            if (result.success) {
+                this.showToast('Pedido impresso com sucesso!', 'success');
+            } else {
+                this.showToast('Erro ao imprimir: ' + result.message, 'error');
+            }
+        } catch (error) {
+            this.showToast('Erro ao imprimir pedido', 'error');
+        }
+    }
+
+    showToast(message, type = 'info') {
+        const toast = document.createElement('div');
+        toast.className = `toast toast-${type}`;
+        toast.textContent = message;
+        document.body.appendChild(toast);
+
+        setTimeout(() => toast.remove(), 3000);
+    }
+
+    async listPrinters() {
+        try {
+            const response = await fetch('/api/printer/list', {
+                credentials: 'include'
+            });
+            const result = await response.json();
+
+            if (result.success) {
+                const select = document.getElementById('printer-device');
+                select.innerHTML = '<option value="">Selecione um dispositivo</option>';
+                
+                result.printers.forEach(printer => {
+                    const option = document.createElement('option');
+                    option.value = printer.path;
+                    option.textContent = `${printer.path} ${printer.writable ? '(✓)' : '(✗ Sem permissão)'}`;
+                    if (!printer.writable) {
+                        option.disabled = true;
+                    }
+                    select.appendChild(option);
+                });
+
+                if (result.printers.length === 0) {
+                    select.innerHTML = '<option value="">Nenhuma impressora detectada</option>';
+                }
+
+                this.showToast('Dispositivos atualizados', 'info');
+            } else {
+                this.showToast('Erro ao listar impressoras', 'error');
+            }
+        } catch (error) {
+            this.showToast('Erro ao listar impressoras', 'error');
+        }
+    }
+
+    async testPrinter() {
+        const devicePath = document.getElementById('printer-device').value;
+        const paperWidth = document.getElementById('printer-width').value;
+
+        if (!devicePath) {
+            this.showToast('Selecione um dispositivo primeiro', 'error');
+            return;
+        }
+
+        try {
+            const response = await fetch('/api/printer/test', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({
+                    device_path: devicePath,
+                    paper_width: parseInt(paperWidth)
+                })
+            });
+            const result = await response.json();
+
+            if (result.success) {
+                this.showToast('Teste de impressão realizado!', 'success');
+            } else {
+                this.showToast('Erro no teste: ' + result.message, 'error');
+            }
+        } catch (error) {
+            this.showToast('Erro ao testar impressora', 'error');
+        }
+    }
+
+    async savePrinterConfig() {
+        const devicePath = document.getElementById('printer-device').value;
+        const paperWidth = document.getElementById('printer-width').value;
+
+        if (!devicePath) {
+            this.showToast('Selecione um dispositivo primeiro', 'error');
+            return;
+        }
+
+        try {
+            const response = await fetch('/api/printer/configure', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({
+                    device_path: devicePath,
+                    paper_width: parseInt(paperWidth),
+                    desktop_id: this.desktopId
+                })
+            });
+            const result = await response.json();
+
+            if (result.success) {
+                this.printerConfig = result.config;
+                this.updatePrinterStatus(true);
+                this.showToast('Impressora configurada com sucesso!', 'success');
+            } else {
+                this.showToast('Erro ao configurar: ' + result.message, 'error');
+            }
+        } catch (error) {
+            this.showToast('Erro ao configurar impressora', 'error');
+        }
+    }
+
+    async removePrinterConfig() {
+        try {
+            const response = await fetch('/api/printer/config', {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({ desktop_id: this.desktopId })
+            });
+            const result = await response.json();
+
+            if (result.success) {
+                this.printerConfig = null;
+                this.updatePrinterStatus(false);
+                this.showToast('Configuração removida', 'success');
+            }
+        } catch (error) {
+            this.showToast('Erro ao remover configuração', 'error');
+        }
+    }
+
+    updatePrinterStatus(configured) {
+        const statusEl = document.getElementById('printer-status');
+        const statusTextEl = document.getElementById('printer-status-text');
+
+        if (configured) {
+            statusEl.className = 'printer-status online';
+            statusTextEl.textContent = 'Configurada e Online';
+        } else {
+            statusEl.className = 'printer-status offline';
+            statusTextEl.textContent = 'Não configurada';
+        }
+    }
+
+    updateDesktopIdDisplay() {
+        const desktopIdEl = document.getElementById('desktop-id');
+        if (desktopIdEl) {
+            desktopIdEl.textContent = this.desktopId;
+        }
+    }
+
+    initPrinterUI() {
+        this.updateDesktopIdDisplay();
+        this.updatePrinterStatus(!!this.printerConfig);
+        this.updateSoundToggle();
+        
+        // Carrega lista de impressoras disponíveis
+        this.listPrinters();
+        
+        // Se já tiver configuração, preenche os campos
+        if (this.printerConfig) {
+            const deviceSelect = document.getElementById('printer-device');
+            const widthSelect = document.getElementById('printer-width');
+            
+            if (deviceSelect) {
+                deviceSelect.value = this.printerConfig.device_path;
+            }
+            if (widthSelect) {
+                widthSelect.value = this.printerConfig.paper_width;
+            }
+        }
     }
 
     initWhatsappUsage() {
@@ -256,6 +841,10 @@ class Admin {
                 alert("Por favor, digite a senha.");
                 return;
             }
+
+            // Solicita permissão de notificação e desbloqueia o áudio
+            // dentro do gesto de clique do usuário (requisito dos navegadores).
+            await this.unlockNotifications();
 
             // Mostrar loading
             const button = document.querySelector(
@@ -463,6 +1052,10 @@ class Admin {
         if (viewId === "categories") this.loadCategories();
         if (viewId === "variations") this.loadVariations();
         if (viewId === "stock") this.loadStock();
+        if (viewId === "settings") {
+            this.loadSettings();
+            this.initPrinterUI();
+        }
         if (viewId === "coupons") this.loadCoupons();
         if (viewId === "orders") this.loadOrders();
         if (viewId === "customers") this.loadCustomers();
@@ -2653,7 +3246,8 @@ class Admin {
         this.imagePicker.targetInputId = targetInputId;
         this.imagePicker.targetPreviewId = targetPreviewId;
         this.imagePicker.page = 1;
-        this.imagePicker.onlyProductAssets = targetInputId === "p-image";
+        // Sempre listar todas as imagens no picker (storage + public + banco)
+        this.imagePicker.onlyProductAssets = false;
 
         const searchInput = document.getElementById("image-picker-search");
         const sourceSelect = document.getElementById("image-picker-source");
@@ -2740,13 +3334,7 @@ class Admin {
             return;
         }
 
-        if (
-            this.imagePicker.targetInputId === "p-image" &&
-            !this.isProductImageUrl(imageUrl)
-        ) {
-            alert("Selecione uma imagem da pasta de produtos.");
-            return;
-        }
+        // Permite selecionar qualquer imagem, mesmo fora da pasta de produtos
 
         targetInput.value = imageUrl;
         targetInput.dispatchEvent(new Event("input", { bubbles: true }));

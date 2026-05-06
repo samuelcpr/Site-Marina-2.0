@@ -38,6 +38,9 @@ class Admin {
         const savedSoundEnabled = localStorage.getItem('admin_sound_enabled');
         this.soundEnabled = savedSoundEnabled === null ? true : savedSoundEnabled === 'true';
         this.newOrderModal = null;
+        this.notificationAudio = null;
+        this.audioUnlocked = false;
+        this.activeNotifications = [];
         this.bulkSelection = {
             products: new Set(),
             categories: new Set(),
@@ -65,11 +68,89 @@ class Admin {
         this.initWhatsappUsage();
         this.initPrinterSystem();
         this.updateSoundToggle();
+        this.initNotificationAudio();
+        this.updateNotificationPermissionUi();
+        // Observação: Notification.requestPermission() exige gesto do usuário
+        // (clique). É invocado em login(), testNotificationSound(),
+        // simulateNewOrder() e enableNotifications().
         await this.checkAuth();
-        
-        // Solicita permissão para notificações nativas
+    }
+
+    initNotificationAudio() {
+        if (this.notificationAudio) return;
+        try {
+            const audio = new Audio('/notification.mp3');
+            audio.preload = 'auto';
+            audio.loop = false;
+            this.notificationAudio = audio;
+        } catch (error) {
+            console.warn('Não foi possível inicializar áudio de notificação:', error);
+        }
+    }
+
+    async unlockNotifications() {
+        // Solicita permissão para notificações nativas (deve ser chamado dentro
+        // de um gesto do usuário — clique em botão de login/teste).
+        let permission = typeof Notification !== 'undefined' ? Notification.permission : 'denied';
         if ('Notification' in window && Notification.permission === 'default') {
-            Notification.requestPermission();
+            try {
+                permission = await Notification.requestPermission();
+            } catch (error) {
+                console.warn('Falha ao solicitar permissão de notificação:', error);
+            }
+        }
+
+        // Desbloqueia o autoplay do áudio com uma reprodução silenciosa.
+        // Após esse "unlock", o navegador permite play() programático nas
+        // próximas chegadas de pedido.
+        if (!this.audioUnlocked && this.notificationAudio) {
+            try {
+                const previousVolume = this.notificationAudio.volume;
+                this.notificationAudio.volume = 0;
+                const playPromise = this.notificationAudio.play();
+                if (playPromise && typeof playPromise.then === 'function') {
+                    await playPromise;
+                }
+                this.notificationAudio.pause();
+                this.notificationAudio.currentTime = 0;
+                this.notificationAudio.volume = previousVolume || 1;
+                this.audioUnlocked = true;
+            } catch (error) {
+                console.warn('Não foi possível desbloquear o áudio:', error);
+            }
+        }
+
+        this.updateNotificationPermissionUi();
+        return permission === 'granted';
+    }
+
+    async enableNotifications() {
+        const granted = await this.unlockNotifications();
+        if (granted) {
+            this.showToast('Notificações ativadas!', 'success');
+        } else if (typeof Notification !== 'undefined' && Notification.permission === 'denied') {
+            this.showToast('Permissão de notificações bloqueada pelo navegador. Habilite nas configurações do site.', 'error');
+        } else {
+            this.showToast('Permissão de notificação não concedida.', 'info');
+        }
+    }
+
+    updateNotificationPermissionUi() {
+        const btn = document.getElementById('notif-permission-btn');
+        if (!btn) return;
+        const permission = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+        if (permission === 'granted') {
+            btn.style.display = 'none';
+        } else if (permission === 'denied') {
+            btn.style.display = '';
+            btn.title = 'Permissão de notificação bloqueada — habilite manualmente nas configurações do site';
+            btn.innerHTML = '<i class="fa-solid fa-bell-slash"></i>';
+            btn.classList.add('btn-icon-danger');
+        } else {
+            btn.style.display = '';
+            btn.title = 'Habilitar notificações de novos pedidos';
+            btn.innerHTML = '<i class="fa-solid fa-bell"></i>';
+            btn.classList.remove('btn-icon-danger');
         }
     }
 
@@ -89,31 +170,68 @@ class Admin {
     }
 
     playNotificationSound() {
-        // Usa apenas Notification API nativa do navegador
-        // Esta API já emite som nativo do sistema operacional
+        // Reproduz o arquivo de áudio para garantir som audível, independentemente
+        // das configurações de som de notificação do sistema operacional.
+        // (Esta é a abordagem usada por Gmail, Slack, Facebook etc.)
+        if (this.notificationAudio) {
+            try {
+                this.notificationAudio.currentTime = 0;
+                this.notificationAudio.volume = 1;
+                const playPromise = this.notificationAudio.play();
+                if (playPromise && typeof playPromise.catch === 'function') {
+                    playPromise.catch((error) => {
+                        console.warn('Falha ao reproduzir som de notificação. O áudio pode não ter sido desbloqueado por um gesto do usuário ainda.', error);
+                    });
+                }
+            } catch (error) {
+                console.warn('Erro ao reproduzir áudio de notificação:', error);
+            }
+        }
+
+        // Mostra notificação nativa do navegador (toast do sistema operacional).
+        // O som é tratado pelo elemento <audio>, então usamos silent: true para
+        // evitar dois sons sobrepostos quando o SO também tocaria seu som padrão.
         if ('Notification' in window && Notification.permission === 'granted') {
-            const notification = new Notification('Novo Pedido!', {
-                body: 'Um novo pedido foi recebido',
-                icon: '/favicon.ico',
-                tag: 'new-order-' + Date.now(),
-                requireInteraction: true,
-                silent: false
-            });
-            
-            notification.onclick = () => {
-                window.focus();
-                notification.close();
-            };
-            
-            // Fecha automaticamente após 10 segundos
-            setTimeout(() => notification.close(), 10000);
+            try {
+                const notification = new Notification('Novo Pedido!', {
+                    body: 'Um novo pedido foi recebido',
+                    icon: '/favicon.ico',
+                    tag: 'new-order-' + Date.now(),
+                    requireInteraction: false,
+                    silent: true
+                });
+
+                notification.onclick = () => {
+                    window.focus();
+                    notification.close();
+                };
+
+                this.activeNotifications.push(notification);
+                // Fecha automaticamente após 10 segundos
+                setTimeout(() => {
+                    try { notification.close(); } catch (e) { /* noop */ }
+                    this.activeNotifications = this.activeNotifications.filter((n) => n !== notification);
+                }, 10000);
+            } catch (error) {
+                console.warn('Falha ao exibir notificação nativa:', error);
+            }
         }
     }
 
     stopNotificationSound() {
-        // Fecha todas as notificações
-        if ('Notification' in window) {
-            // Não há método nativo para fechar todas, cada notificação deve ser fechada individualmente
+        if (this.notificationAudio) {
+            try {
+                this.notificationAudio.pause();
+                this.notificationAudio.currentTime = 0;
+            } catch (error) {
+                console.warn('Erro ao parar áudio de notificação:', error);
+            }
+        }
+        if (this.activeNotifications && this.activeNotifications.length) {
+            this.activeNotifications.forEach((n) => {
+                try { n.close(); } catch (e) { /* noop */ }
+            });
+            this.activeNotifications = [];
         }
     }
 
@@ -297,13 +415,15 @@ class Admin {
         }
     }
 
-    testNotificationSound() {
+    async testNotificationSound() {
+        await this.unlockNotifications();
         this.playNotificationSound();
         this.showToast('Som de teste tocado!', 'success');
     }
 
-    simulateNewOrder() {
+    async simulateNewOrder() {
         console.log('Simulando novo pedido...');
+        await this.unlockNotifications();
         this.triggerNewOrderAlert(1);
         this.showToast('Notificação de pedido simulada!', 'info');
     }
@@ -721,6 +841,10 @@ class Admin {
                 alert("Por favor, digite a senha.");
                 return;
             }
+
+            // Solicita permissão de notificação e desbloqueia o áudio
+            // dentro do gesto de clique do usuário (requisito dos navegadores).
+            await this.unlockNotifications();
 
             // Mostrar loading
             const button = document.querySelector(
