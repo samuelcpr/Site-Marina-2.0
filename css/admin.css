@@ -2527,3 +2527,16 @@ textarea:focus {
     color: #065f46;
     border-color: #10b981;
 }
+
+.btn-icon.btn-icon-danger {
+    background: #fee2e2;
+    color: #991b1b;
+    border-color: #f87171;
+}
+
+.btn-icon.btn-icon-danger:hover {
+    background: #fecaca;
+    color: #7f1d1d;
+    border-color: #dc2626;
+}
+
