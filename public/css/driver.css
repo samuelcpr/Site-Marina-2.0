@@ -1,0 +1,138 @@
+:root {
+    --primary: #ff6b00;
+    --dark: #111827;
+    --bg: #f4f6fb;
+    --border: #e5e7eb;
+}
+* {
+    box-sizing: border-box;
+    font-family: "Segoe UI", sans-serif;
+}
+body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--dark);
+}
+.topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 16px 24px;
+    background: #fff;
+    border-bottom: 1px solid var(--border);
+}
+.layout {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 16px;
+}
+.panel {
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+}
+.hidden {
+    display: none;
+}
+.form {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.form input {
+    flex: 1;
+    min-width: 260px;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+.btn {
+    background: #fff;
+    border: 1px solid var(--border);
+    padding: 8px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    text-decoration: none;
+    color: var(--dark);
+}
+.btn.primary {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+}
+.muted {
+    color: #6b7280;
+    font-size: 12px;
+}
+.driver-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 12px;
+}
+.columns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+}
+.card-column {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    background: #f8fafc;
+}
+.list {
+    display: grid;
+    gap: 10px;
+    margin-top: 8px;
+}
+.order-card {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: #fff;
+    padding: 10px;
+}
+.order-card h4 {
+    margin: 0 0 6px;
+}
+.order-row {
+    margin: 3px 0;
+    font-size: 14px;
+}
+.order-actions {
+    margin-top: 10px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.order-actions input,
+.order-actions select {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px;
+}
+.badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+}
+.badge.available {
+    background: #dcfce7;
+    color: #166534;
+}
+.badge.onroute {
+    background: #ffedd5;
+    color: #9a3412;
+}
+.badge.done {
+    background: #e0e7ff;
+    color: #3730a3;
+}
+@media (max-width: 900px) {
+    .columns {
+        grid-template-columns: 1fr;
+    }
+}
